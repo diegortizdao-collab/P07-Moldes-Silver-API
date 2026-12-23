@@ -36,13 +36,30 @@ async function safeEqual(a, b) {
   return diff === 0;
 }
 
+// Ingreso único del SGC (portada): un pase de rol Dirección entra como "direccion" (solo lectura)
+// o "direccion_edita" (igual que planta) según su permiso en sgc_permisos. Las claves de siempre siguen igual.
+async function sha256hex(t) {
+  const h = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(String(t))));
+  return [...h].map(x => x.toString(16).padStart(2, '0')).join('');
+}
 async function roleOf(req, env) {
   const given = req.headers.get('X-Clave');
-  if (!given) return null;
-  const [admin, planta] = await Promise.all([secret(env.ADMIN_KEY), secret(env.PLANTA_KEY)]);
-  if (admin && await safeEqual(given, admin)) return 'admin';
-  if (planta && await safeEqual(given, planta)) return 'planta';
-  return null;
+  if (given) {
+    const [admin, planta] = await Promise.all([secret(env.ADMIN_KEY), secret(env.PLANTA_KEY)]);
+    if (admin && await safeEqual(given, admin)) return 'admin';
+    if (planta && await safeEqual(given, planta)) return 'planta';
+  }
+  const tok = (req.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '');
+  if (!tok) return null;
+  const dbUrl = await secret(env.DATABASE_URL);
+  if (!dbUrl) return null;
+  const r = await neon(dbUrl).query(`select coalesce(p.permiso, 'ver') as permiso from sgc_sesiones s
+      join sgc_usuarios u on u.email = s.email and u.activo
+      left join sgc_permisos p on p.rol = u.rol and p.app = 'p07'
+      where s.token_hash = $1 and s.expira > now()`, [await sha256hex(tok)]);
+  if (!r.length) return null;
+  if (r[0].permiso === 'ninguno') throw new HttpError(403, 'No tenés acceso a esta app.');
+  return r[0].permiso === 'editar' ? 'direccion_edita' : 'direccion';
 }
 
 function corsHeaders(req, env) {
@@ -50,7 +67,7 @@ function corsHeaders(req, env) {
   const origin = req.headers.get('Origin');
   const h = {
     'Access-Control-Allow-Methods': 'GET, POST, PATCH, PUT, DELETE, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, X-Clave',
+    'Access-Control-Allow-Headers': 'Content-Type, X-Clave, Authorization',
     'Access-Control-Max-Age': '86400',
     'Vary': 'Origin',
   };
@@ -187,6 +204,7 @@ async function handle(req, env, url, ctx) {
   const ip = req.headers.get('CF-Connecting-IP') || null;
 
   if (pathname === '/api/login' && method === 'POST') return json(req, env, { ok: true, rol: role });
+  if (role === 'direccion' && method !== 'GET') throw new HttpError(403, 'Tu acceso es de solo lectura en esta app.');
 
   const dbUrl = await secret(env.DATABASE_URL);
   if (!dbUrl) throw new HttpError(500, 'Servidor sin base de datos configurada.');
